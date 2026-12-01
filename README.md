@@ -109,7 +109,7 @@ Run the new single-display prototype with
 to open a viewport filled by tiles on both sides of a narrow library
 seam. Drag or scroll to browse the wall. Click a tile to open details
 in the seam, or switch between Home, Applications, Files, Workspaces
-and System with the bottom tabs or the arrow keys. On the desktop,
+and System with the seam navigation or the arrow keys. On the desktop,
 drag empty space to pan or hold Super and drag a window to move it.
 The wall and seam take inspiration from Folia's Bravais design.
 

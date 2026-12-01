@@ -34,9 +34,9 @@ impl Tab {
     fn title(self) -> &'static str {
         match self {
             Self::Home => "Home",
-            Self::Applications => "Applications",
+            Self::Applications => "Apps",
             Self::Files => "Files",
-            Self::Workspaces => "Workspaces",
+            Self::Workspaces => "Spaces",
             Self::System => "System",
         }
     }
@@ -262,21 +262,12 @@ struct Layout {
     size: Size<i32, Logical>,
     leaves: [Rect; 2],
     seam: Rect,
-    tabs: Rect,
+    detail: bool,
     pan: Point<i32, Logical>,
 }
 
 impl Layout {
     fn new(size: Size<i32, Logical>, detail: bool, pan: Point<f64, Logical>) -> Self {
-        let tab_width = (size.w * 3 / 5).clamp(270, 600).min(size.w);
-        let tab_height = (size.h / 14).clamp(32, 54).min(size.h);
-        let inset = (size.h / 32).clamp(10, 22).min(size.h - tab_height);
-        let tabs = rect(
-            (size.w - tab_width) / 2,
-            size.h - tab_height - inset,
-            tab_width,
-            tab_height,
-        );
         let seam_width = if detail {
             (size.w * 31 / 100).clamp(128, 360)
         } else {
@@ -291,7 +282,7 @@ impl Layout {
             size,
             leaves: [left, right],
             seam,
-            tabs,
+            detail,
             pan: Self::clamp_pan(size, pan).to_i32_round(),
         }
     }
@@ -351,6 +342,9 @@ impl Layout {
     }
 
     fn tab_at(&self, point: Point<f64, Logical>) -> Option<Tab> {
+        if self.detail {
+            return None;
+        }
         Tab::ALL
             .into_iter()
             .enumerate()
@@ -358,12 +352,15 @@ impl Layout {
     }
 
     fn tab(&self, index: usize) -> Rect {
-        let weights = [15, 24, 13, 24, 17];
-        let before: i32 = weights[..index].iter().sum();
-        let total: i32 = weights.iter().sum();
-        let start = self.tabs.loc.x + self.tabs.size.w * before / total;
-        let end = self.tabs.loc.x + self.tabs.size.w * (before + weights[index]) / total;
-        rect(start, self.tabs.loc.y, end - start, self.tabs.size.h)
+        let top = (self.seam.size.h / 8).min(72);
+        let height = ((self.seam.size.h - top) / Tab::ALL.len() as i32).min(52);
+        let width = (self.seam.size.w - 8).max(0);
+        rect(
+            self.seam.loc.x + 4,
+            top + index as i32 * height,
+            width,
+            height,
+        )
     }
 }
 
@@ -612,34 +609,6 @@ impl Paint<'_> {
         }
         self.clip = screen;
         self.seam(&layout, tab, detail);
-
-        self.rounded(layout.tabs, 18, [13, 15, 21, 248]);
-        for (index, item) in Tab::ALL.into_iter().enumerate() {
-            let button = layout.tab(index);
-            let active = item == tab;
-            if active {
-                self.rounded(inset(button, 4), 14, [49, 53, 66, 255]);
-                let line_y = button.loc.y + button.size.h - (button.size.h / 6).max(3);
-                let line_w = (button.size.w / 5).max(1);
-                self.rounded(
-                    rect(
-                        button.loc.x + (button.size.w - line_w) / 2,
-                        line_y,
-                        line_w,
-                        2,
-                    ),
-                    1,
-                    ACCENT,
-                );
-            }
-            self.text(
-                inset(button, 6),
-                item.title(),
-                13.0,
-                if active { INK } else { MUTED },
-                Align::Center,
-            );
-        }
     }
 
     fn tile(&mut self, area: Rect, tile: Tile, index: usize, selected: bool) {
@@ -783,22 +752,43 @@ impl Paint<'_> {
             return;
         }
 
-        let inner = inset(area, (area.size.w / 8).clamp(5, 12));
-        let glyph = (inner.size.w / 3).clamp(9, 23);
-        let x = inner.loc.x + (inner.size.w - glyph) / 2;
-        self.icon(rect(x, 24, glyph, glyph), tab);
-        self.text(
-            rect(inner.loc.x, 55, inner.size.w, 22),
-            tab.title(),
-            15.0,
-            INK,
-            Align::Center,
-        );
-        let rule = (inner.size.w / 3).max(1);
-        self.fill(
-            rect(inner.loc.x + (inner.size.w - rule) / 2, 96, rule, 1),
-            RULE,
-        );
+        for (index, item) in Tab::ALL.into_iter().enumerate() {
+            let entry = inset(layout.tab(index), 2);
+            if entry.size.w < 8 || entry.size.h < 8 {
+                continue;
+            }
+            let active = item == tab;
+            if active {
+                self.rounded(entry, 7, [43, 46, 60, 255]);
+            }
+            let label = item.title();
+            let glyph = entry.size.w.min(entry.size.h).min(16);
+            let show_label = entry.size.w >= 34 && entry.size.h >= 35;
+            let icon_y = entry.loc.y
+                + if show_label {
+                    5
+                } else {
+                    (entry.size.h - glyph) / 2
+                };
+            self.icon(
+                rect(
+                    entry.loc.x + (entry.size.w - glyph) / 2,
+                    icon_y,
+                    glyph,
+                    glyph,
+                ),
+                item,
+            );
+            if show_label {
+                self.text(
+                    rect(entry.loc.x, icon_y + glyph + 2, entry.size.w, 15),
+                    label,
+                    10.0,
+                    if active { INK } else { MUTED },
+                    Align::Center,
+                );
+            }
+        }
     }
 
     fn icon(&mut self, area: Rect, tab: Tab) {
