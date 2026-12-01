@@ -176,7 +176,8 @@ fn run(shutdown: &ShutdownSignal) -> BackendResult {
         let status = event_loop.dispatch_new_events(|event| match event {
             WinitEvent::CloseRequested => should_exit = true,
             WinitEvent::Input(event) => input::handle(&mut app, &output_layout, event),
-            WinitEvent::Resized { .. } | WinitEvent::Focus(_) | WinitEvent::Redraw => {}
+            WinitEvent::Focus(false) => input::nested_focus_lost(&mut app),
+            WinitEvent::Resized { .. } | WinitEvent::Focus(true) | WinitEvent::Redraw => {}
         });
         if should_exit || matches!(status, PumpStatus::Exit(_)) {
             return Ok(());

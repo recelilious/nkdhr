@@ -10,9 +10,9 @@ Wayland compositor, and a control plane brokers every system-level action
 (power, network, audio, brightness, session and nkdhr's own configuration)
 between the desktop and the underlying system services.
 
-The project is in early development. What exists today is the control plane
-and the compositor's display protocol layer; the interaction design that
-sits on top of them is being redesigned (see [Status](#status)).
+The project is in early development. It has a control plane, a compositor
+protocol layer and a single-display desktop interaction prototype
+(see [Status](#status)).
 Documentation lives in `docs/` in English and Simplified Chinese.
 
 ## Scope
@@ -50,8 +50,7 @@ display arrangement.
 
 ### Compositor
 
-`nkdhr-compositor` is nkdhr's Wayland compositor, reduced to the display
-protocol layer:
+`nkdhr-compositor` is nkdhr's Wayland compositor.
 
 - **Backends**: a nested backend that runs as a window inside an existing
   X11 or Wayland desktop for development, and a TTY backend that drives
@@ -76,13 +75,12 @@ protocol layer:
   through `nkdhrd`'s `outputs` namespace (position and scale per
   connector, applied live); displays without an entry are placed side by
   side automatically.
-- **Window behaviour**: a deliberately minimal, permanent default. New
+- **Fallback window behaviour**: a deliberately minimal default. New
   windows open centred on the display under the pointer and take keyboard
   focus; a click focuses and raises a window; applications move and resize
   themselves through their own title bars, and the compositor carries out
-  those requests; decorations are always client-side. There is no
-  launcher, panel or workspace, and no compositor shortcut besides
-  virtual-terminal switching.
+  those requests, and decorations are client-side. A single connected
+  display enables the desktop prototype.
 
 The backend and protocol work was verified when the compositor milestones
 were accepted on 2026-08-08, including real-TTY operation, physical output
@@ -92,8 +90,8 @@ record.
 
 ### Interaction design
 
-The first interaction design was withdrawn on 2026-10-23 and is being
-redesigned. It comprised the infinite canvas window model (pannable,
+The first interaction design was withdrawn on 2026-10-23. It comprised
+the infinite canvas window model (pannable,
 zoomable world coordinates, overview, output groups, pinned widgets,
 numbered workspaces and position marks), the shared rendering and UI
 toolkit, theming, the motion system, the integrated shell and the settings
@@ -106,8 +104,12 @@ git checkout archive/interaction-v1      # the complete previous state
 git show archive/interaction-v1:<path>   # one file from it
 ```
 
-Until a new design is settled, the compositor provides only the minimal
-window behaviour described above.
+Run the new single-display prototype with
+`cargo run -p nkdhr-compositor -- --nested`. Tap the Windows key (Super)
+to open the wall. Click a tab or use the arrow keys to switch between
+Home, Applications, Files, Workspaces and System. Drag empty desktop space
+to pan, or hold Super and drag a window to move it. The wall and seam
+take inspiration from Folia's Bravais design.
 
 ### Crates
 

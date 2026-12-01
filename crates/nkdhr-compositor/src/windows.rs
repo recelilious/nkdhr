@@ -115,6 +115,18 @@ impl ManagedWindow {
         self.window.geometry()
     }
 
+    /// The client-drawn frame in desktop coordinates, excluding shadows.
+    pub fn frame(&self) -> Option<Rectangle<i32, Logical>> {
+        let origin = self.location?;
+        let mut frame = self.geometry();
+        frame.loc.x = frame.loc.x.saturating_add(origin.x);
+        frame.loc.y = frame.loc.y.saturating_add(origin.y);
+        if frame.size.w <= 0 || frame.size.h <= 0 {
+            return None;
+        }
+        Some(frame)
+    }
+
     /// Everything the window draws in window-local coordinates, popups
     /// included.
     pub fn bbox(&self) -> Rectangle<i32, Logical> {
@@ -334,6 +346,18 @@ impl WindowStore {
                 origin: (location + offset).to_f64(),
             })
         })
+    }
+
+    /// Hit-tests at a seat coordinate, returning a seat-relative origin.
+    pub fn surface_under_at(
+        &self,
+        point: Point<f64, Logical>,
+        camera: Point<i32, Logical>,
+    ) -> Option<SurfaceHit> {
+        let camera = camera.to_f64();
+        let mut hit = self.surface_under(point + camera)?;
+        hit.origin -= camera;
+        Some(hit)
     }
 
     /// Removes windows whose client is gone. Graceful destruction removes a

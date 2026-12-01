@@ -31,7 +31,7 @@ use smithay::xwayland::xwm::{Reorder, ResizeEdge, X11Wm, XwmHandler, XwmId};
 use crate::grabs::{self, ResizeEdges};
 use crate::input;
 use crate::state::{App, SelectionOwner};
-use crate::windows::{self, ManagedWindow, WindowId};
+use crate::windows::{ManagedWindow, WindowId};
 
 impl XWaylandShellHandler for App {
     fn xwayland_shell_state(&mut self) -> &mut XWaylandShellState {
@@ -84,11 +84,7 @@ impl App {
         }
 
         let window = Window::new_x11_window(surface.clone());
-        let location = windows::initial_location(
-            window.geometry(),
-            self.output_layout(),
-            self.pointer_location(),
-        );
+        let location = Self::x11_location(self.initial_window_location(window.geometry()));
         let id = self.windows.insert_placed(window, location);
         self.set_x11_geometry(id, Rectangle::new(location, x11_geometry.size));
         println!(

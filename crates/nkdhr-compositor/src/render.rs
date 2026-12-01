@@ -90,20 +90,35 @@ where
         }
         return elements;
     }
-    elements.extend(dnd_icon_elements(renderer, app, output));
+    if app.wall.is_open() {
+        elements.extend(
+            app.wall
+                .render(renderer, output.logical_size, output.scale)
+                .map(OutputRenderElement::from),
+        );
+    } else {
+        elements.extend(dnd_icon_elements(renderer, app, output));
+    }
+    let offset = app.camera_offset();
+    let preview = app.canvas.preview();
+    let mut above_preview = preview.is_some();
     for window in app.windows.placed().rev() {
         let Some(location) = window
             .location()
-            .filter(|_| overlaps_output(window, output))
+            .filter(|_| overlaps_output(window, output, offset))
         else {
             continue;
         };
-        let origin = (location - output.global_location).to_physical_precise_round(output.scale);
+        if preview == Some(window.id()) {
+            above_preview = false;
+        }
+        let origin =
+            (location - output.global_location - offset).to_physical_precise_round(output.scale);
         elements.extend(window.window().render_elements::<OutputRenderElement<R>>(
             renderer,
             origin,
             output.scale.into(),
-            1.0,
+            if above_preview { 0.28 } else { 1.0 },
         ));
     }
     elements
@@ -180,10 +195,23 @@ where
     )
 }
 
-fn overlaps_output(window: &ManagedWindow, output: &ResolvedOutput) -> bool {
+fn world_output_rect(
+    output: &ResolvedOutput,
+    offset: Point<i32, Logical>,
+) -> Rectangle<i32, Logical> {
+    let mut rect = output.rect();
+    rect.loc += offset;
+    rect
+}
+
+fn overlaps_output(
+    window: &ManagedWindow,
+    output: &ResolvedOutput,
+    offset: Point<i32, Logical>,
+) -> bool {
     window
         .global_bbox()
-        .is_some_and(|bbox| bbox.overlaps(output.rect()))
+        .is_some_and(|bbox| bbox.overlaps(world_output_rect(output, offset)))
 }
 
 /// Keeps `wl_surface` output membership and the preferred fractional scale
@@ -214,7 +242,8 @@ pub fn update_output_membership(app: &App, output: &Output, resolved: &ResolvedO
         );
     }
 
-    let output_rect = resolved.rect();
+    let offset = app.camera_offset();
+    let output_rect = world_output_rect(resolved, offset);
     for window in app.windows.iter() {
         let Some(root) = window.wl_surface() else {
             continue;
@@ -230,7 +259,7 @@ pub fn update_output_membership(app: &App, output: &Output, resolved: &ResolvedO
             app.output_layout()
                 .outputs()
                 .iter()
-                .filter(|candidate| candidate.rect().overlaps(bbox))
+                .filter(|candidate| world_output_rect(candidate, offset).overlaps(bbox))
                 .map(|candidate| candidate.scale)
                 .reduce(f64::max)
         });
@@ -281,7 +310,7 @@ pub fn send_frame_callbacks(app: &App, output: &Output, resolved: &ResolvedOutpu
         for window in app
             .windows
             .placed()
-            .filter(|window| overlaps_output(window, resolved))
+            .filter(|window| overlaps_output(window, resolved, app.camera_offset()))
         {
             window
                 .window()

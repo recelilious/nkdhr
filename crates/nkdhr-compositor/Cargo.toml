@@ -25,6 +25,7 @@ tty = [
 ]
 
 [dependencies]
+fontdue = "0.9.4"
 libc = "0.2.189"
 nkdhr-ipc = { version = "0.1.0", path = "../nkdhr-ipc" }
 signal-hook = { version = "0.4.5", default-features = false }

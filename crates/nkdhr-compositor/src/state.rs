@@ -205,6 +205,10 @@ pub struct App {
     /// [`App::finish_client_dispatch`] cancels it once the request is done.
     cancel_drag_after_dispatch: bool,
     pub windows: WindowStore,
+    pub canvas: crate::canvas::Canvas,
+    pub wall: crate::wall::Wall,
+    pub desktop_input: input::DesktopInput,
+    focus_before_wall: Option<KeyboardFocusTarget>,
     /// A copy of the backend's current layout. Protocol handlers, the
     /// commit-time placement rule in particular, have no access to the
     /// backend, so `App` keeps its own copy, replaced through
@@ -258,6 +262,10 @@ impl App {
             popup_grab: None,
             cancel_drag_after_dispatch: false,
             windows: WindowStore::default(),
+            canvas: crate::canvas::Canvas::default(),
+            wall: crate::wall::Wall::default(),
+            desktop_input: input::DesktopInput::default(),
+            focus_before_wall: None,
             output_layout: OutputLayout::default(),
             focus_before_lock: None,
             vt_switching_enabled: false,
@@ -287,6 +295,82 @@ impl App {
         &self.output_layout
     }
 
+    pub fn desktop_output(&self) -> Option<&crate::outputs::ResolvedOutput> {
+        match self.output_layout.outputs() {
+            [output] => Some(output),
+            _ => None,
+        }
+    }
+
+    pub fn camera_offset(&self) -> Point<i32, Logical> {
+        self.desktop_output()
+            .map_or_else(|| (0, 0).into(), |_| self.canvas.offset())
+    }
+
+    pub fn toggle_wall(&mut self) {
+        if self.wall.is_open() {
+            self.close_wall();
+            return;
+        }
+        if self.desktop_output().is_none()
+            || self.session_locked()
+            || self
+                .seat
+                .get_pointer()
+                .is_some_and(|pointer| pointer.is_grabbed())
+            || self
+                .seat
+                .get_keyboard()
+                .is_some_and(|keyboard| keyboard.is_grabbed())
+            || self
+                .seat
+                .get_touch()
+                .is_some_and(|touch| touch.is_grabbed())
+        {
+            return;
+        }
+        self.focus_before_wall = self
+            .seat
+            .get_keyboard()
+            .and_then(|keyboard| keyboard.current_focus());
+        self.canvas.cancel();
+        self.wall.toggle();
+        self.user_actions = UserActionSerials::default();
+        self.set_keyboard_focus(None);
+        input::refresh_pointer_focus(self);
+    }
+
+    pub fn close_wall(&mut self) {
+        if self.wall.is_open() {
+            self.wall.close();
+            match self.focus_before_wall.take() {
+                Some(target) if target.alive() => self.set_keyboard_focus(Some(target)),
+                _ => self.focus_topmost(),
+            }
+            input::refresh_pointer_focus(self);
+        }
+    }
+
+    pub fn constrain_camera(&mut self) {
+        if let Some(viewport) = self.desktop_output().map(|output| output.rect()) {
+            self.canvas.constrain(&self.windows, viewport);
+        }
+    }
+
+    pub(crate) fn initial_window_location(
+        &self,
+        geometry: Rectangle<i32, Logical>,
+    ) -> Point<i32, Logical> {
+        match self.desktop_output() {
+            Some(output) => self
+                .canvas
+                .initial_location(&self.windows, geometry, output.rect()),
+            None => {
+                windows::initial_location(geometry, &self.output_layout, self.pointer_location())
+            }
+        }
+    }
+
     /// Adopts a newly resolved output layout.
     ///
     /// Reconciles the protocol bookkeeping keyed by output name (session-lock
@@ -300,9 +384,21 @@ impl App {
     pub fn set_output_layout(&mut self, layout: OutputLayout) {
         self.protocols
             .reconcile_outputs(layout.outputs().iter().map(|output| output.name.clone()));
+        let keep_canvas = self.desktop_output().is_some() && layout.outputs().len() == 1;
         self.output_layout = layout;
         self.protocols.fit_lock_surfaces(&self.output_layout);
         self.keep_keyboard_on_lock_surface();
+
+        if keep_canvas {
+            self.constrain_camera();
+            input::refresh_pointer_focus(self);
+            return;
+        }
+        self.canvas.clear();
+        self.desktop_input.cancel_super();
+        if !self.session_locked() {
+            self.close_wall();
+        }
 
         let pointer = self.pointer_location();
         let stranded = self
@@ -375,7 +471,11 @@ impl App {
 
     /// Sets a managed X11 window's position and size together: the store
     /// location and the X11 configure always agree.
-    pub fn set_x11_geometry(&mut self, id: WindowId, geometry: Rectangle<i32, Logical>) -> bool {
+    pub fn set_x11_geometry(
+        &mut self,
+        id: WindowId,
+        mut geometry: Rectangle<i32, Logical>,
+    ) -> bool {
         let Some(surface) = self
             .windows
             .get(id)
@@ -385,6 +485,7 @@ impl App {
         else {
             return false;
         };
+        geometry.loc = Self::x11_location(geometry.loc);
         if let Err(error) = surface.configure(geometry) {
             eprintln!(
                 "nkdhr-compositor: failed to configure X11 window {}: {error}",
@@ -392,6 +493,13 @@ impl App {
             );
         }
         self.windows.set_location(id, geometry.loc)
+    }
+
+    /// X11 encodes window positions as signed 16-bit values.
+    pub(crate) fn x11_location(location: Point<i32, Logical>) -> Point<i32, Logical> {
+        let min = i32::from(i16::MIN);
+        let max = i32::from(i16::MAX);
+        (location.x.clamp(min, max), location.y.clamp(min, max)).into()
     }
 
     /// Raises a window and gives it keyboard focus. Mapping a window and
@@ -478,6 +586,8 @@ impl App {
     fn apply_policy_focus(&mut self, target: Option<KeyboardFocusTarget>) {
         if self.session_locked() {
             self.focus_before_lock = target;
+        } else if self.wall.is_open() {
+            self.focus_before_wall = target;
         } else {
             self.set_keyboard_focus(target);
         }
@@ -488,6 +598,8 @@ impl App {
     fn window_holds_focus(&self, id: WindowId) -> bool {
         let focus = if self.session_locked() {
             self.focus_before_lock.clone()
+        } else if self.wall.is_open() {
+            self.focus_before_wall.clone()
         } else {
             self.seat
                 .get_keyboard()
@@ -554,6 +666,13 @@ impl App {
     /// chain was settled. This must run before the lock takes the popup
     /// grab.
     pub(crate) fn remember_focus_for_lock(&mut self) {
+        self.canvas.cancel();
+        self.desktop_input.cancel_super();
+        if self.wall.is_open() {
+            self.wall.close();
+            self.focus_before_lock = self.focus_before_wall.take();
+            return;
+        }
         let popup_root = self
             .popup_grab
             .as_ref()
@@ -634,6 +753,7 @@ impl App {
         if self.windows.remove(id).is_none() {
             return;
         }
+        self.constrain_camera();
         if held_focus {
             self.focus_topmost();
         }
@@ -646,8 +766,7 @@ impl App {
         let Some(geometry) = self.windows.get(id).map(ManagedWindow::geometry) else {
             return;
         };
-        let location =
-            windows::initial_location(geometry, &self.output_layout, self.pointer_location());
+        let location = self.initial_window_location(geometry);
         self.windows.place(id, location);
         println!(
             "nkdhr-compositor: mapped window {id} at ({}, {})",
@@ -663,6 +782,7 @@ impl App {
     fn unplace_toplevel(&mut self, id: WindowId) {
         let held_focus = self.window_holds_focus(id);
         self.windows.unplace(id);
+        self.constrain_camera();
         if held_focus {
             self.focus_topmost();
         }
@@ -697,6 +817,11 @@ impl App {
             (true, true) => {
                 if let Some(location) = self.windows.get_mut(id).and_then(grabs::commit_resize) {
                     self.windows.set_location(id, location);
+                }
+                let previous_offset = self.camera_offset();
+                self.constrain_camera();
+                if self.camera_offset() != previous_offset {
+                    input::refresh_pointer_focus(self);
                 }
             }
             (false, false) => {}
@@ -739,6 +864,7 @@ impl App {
         }
         self.keep_keyboard_on_lock_surface();
         if reclaimed > 0 {
+            self.constrain_camera();
             input::refresh_pointer_focus(self);
         }
         reclaimed
@@ -802,10 +928,11 @@ impl App {
                 && self.windows.placed().any(|window| {
                     window.matches_surface(surface)
                         && window.global_bbox().is_some_and(|bbox| {
-                            self.output_layout
-                                .outputs()
-                                .iter()
-                                .any(|output| output.rect().overlaps(bbox))
+                            self.output_layout.outputs().iter().any(|output| {
+                                let mut viewport = output.rect();
+                                viewport.loc += self.camera_offset();
+                                viewport.overlaps(bbox)
+                            })
                         })
                 })
         })
@@ -847,7 +974,7 @@ impl App {
         seat: &wl_seat::WlSeat,
         serial: Serial,
     ) -> bool {
-        if self.session_locked() {
+        if self.session_locked() || self.wall.is_open() || self.canvas.dragging() {
             return false;
         }
         let Some(seat) = Seat::<Self>::from_resource(seat).filter(|seat| *seat == self.seat) else {

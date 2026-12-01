@@ -9,12 +9,9 @@ development. It serves native Wayland clients and X11 applications (through
 an integrated XWayland server), drives every connected display, and keeps
 the session safe while it is locked.
 
-It deliberately has a small, fixed window behaviour: windows open centred,
-a click focuses and raises, and applications move and resize themselves
-through their own title bars. nkdhr's interaction design is being
-redesigned. The previous interaction layer (the infinite canvas,
-workspaces and the integrated shell) was removed on 2026-10-23 and is
-preserved at the git tag `archive/interaction-v1`.
+This guide describes the underlying protocol behaviour. With a single
+connected display, the [desktop interaction prototype](../../README.md#interaction-design)
+adds a pannable canvas and the five-tab Super wall.
 
 ## Building
 

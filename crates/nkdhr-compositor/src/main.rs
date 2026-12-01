@@ -1,4 +1,5 @@
 mod backends;
+mod canvas;
 mod cursor;
 mod grabs;
 mod input;
@@ -7,6 +8,7 @@ mod protocols;
 mod render;
 mod shutdown;
 mod state;
+mod wall;
 mod windows;
 
 use backends::Backend;

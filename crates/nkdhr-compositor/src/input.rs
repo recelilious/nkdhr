@@ -2,18 +2,15 @@
 //!
 //! Its order is fixed. While a session lock is in force, the fail-closed
 //! lock path handles the event and nothing else runs. Otherwise every key
-//! passes the VT-switch intercept, the only compositor shortcut, and every
-//! event then takes the default routing: forwarding to the seat, plus the
-//! click-to-focus rule. A future interaction layer handles events between
-//! the intercept and the default routing (see `docs/compositor/EXTENDING.md`);
-//! the lock path and the VT intercept always run before it.
+//! passes the VT-switch intercept. The single-display desktop takes the
+//! wall and canvas gestures before the default client input path.
 //!
 //! The router consults nothing but the seat, the window store, the output
 //! layout, the lock state and the open popup-grab chain, which a touch
 //! outside it dismisses. It records only which touch points are down and
 //! the latest user action of each kind, with the client it reached.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use smithay::backend::input::{
     AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, GestureBeginEvent,
@@ -21,7 +18,7 @@ use smithay::backend::input::{
     KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
     TouchEvent, TouchSlot,
 };
-use smithay::input::keyboard::{FilterResult, Keysym, ModifiersState};
+use smithay::input::keyboard::{FilterResult, Keycode, Keysym, ModifiersState};
 use smithay::input::pointer::{
     AxisFrame, ButtonEvent, GestureHoldBeginEvent, GestureHoldEndEvent, GesturePinchBeginEvent,
     GesturePinchEndEvent, GesturePinchUpdateEvent as PointerPinchUpdateEvent,
@@ -41,6 +38,138 @@ use smithay::wayland::seat::WaylandFocus;
 use crate::outputs::OutputLayout;
 use crate::state::{App, KeyboardFocusTarget};
 use crate::windows::ManagedWindow;
+
+const LEFT_BUTTON: u32 = 0x110;
+const SUPER_TAP_MS: u32 = 500;
+
+#[derive(Default)]
+pub struct DesktopInput {
+    super_press: Option<(Keycode, u32)>,
+    super_used: bool,
+    keys: HashSet<Keycode>,
+    canceled_keys: HashSet<Keycode>,
+    buttons: HashSet<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DesktopKey {
+    Forward,
+    Consume,
+    ToggleWall,
+    CloseWall,
+    StepTab(i32),
+    FinishSuper,
+    CancelCanvas,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DesktopMode {
+    Disabled,
+    Canvas,
+    Wall,
+}
+
+impl DesktopInput {
+    fn super_held(&self) -> bool {
+        self.super_press.is_some()
+    }
+
+    fn use_super(&mut self) {
+        self.super_used = true;
+    }
+
+    pub fn cancel_super(&mut self) {
+        self.super_press = None;
+        self.super_used = false;
+    }
+
+    fn key(
+        &mut self,
+        code: Keycode,
+        state: KeyState,
+        time: u32,
+        sym: Keysym,
+        modifiers: &ModifiersState,
+        mode: DesktopMode,
+    ) -> DesktopKey {
+        if state == KeyState::Released {
+            if self.canceled_keys.remove(&code) {
+                return DesktopKey::Consume;
+            }
+            if !self.keys.remove(&code) {
+                return DesktopKey::Forward;
+            }
+            if let Some((super_code, started)) = self.super_press
+                && code == super_code
+            {
+                let tap = !self.super_used && time.wrapping_sub(started) <= SUPER_TAP_MS;
+                self.cancel_super();
+                if mode != DesktopMode::Disabled {
+                    return if tap {
+                        DesktopKey::ToggleWall
+                    } else {
+                        DesktopKey::FinishSuper
+                    };
+                }
+            }
+            return DesktopKey::Consume;
+        }
+
+        self.canceled_keys.remove(&code);
+        if self.keys.contains(&code) {
+            return DesktopKey::Consume;
+        }
+        if mode == DesktopMode::Disabled {
+            return DesktopKey::Forward;
+        }
+        if matches!(sym, Keysym::Super_L | Keysym::Super_R) {
+            if self.super_held() {
+                self.use_super();
+            } else {
+                self.super_press = Some((code, time));
+                self.super_used = modifiers.ctrl || modifiers.alt || modifiers.shift;
+            }
+            self.keys.insert(code);
+            return DesktopKey::Consume;
+        }
+        if self.super_held() {
+            self.use_super();
+        }
+        if mode == DesktopMode::Canvas && !self.super_held() {
+            return DesktopKey::Forward;
+        }
+
+        self.keys.insert(code);
+        match (mode, sym) {
+            (DesktopMode::Wall, Keysym::Escape) => DesktopKey::CloseWall,
+            (DesktopMode::Wall, Keysym::Left) => DesktopKey::StepTab(-1),
+            (DesktopMode::Wall, Keysym::Right) => DesktopKey::StepTab(1),
+            (DesktopMode::Wall, Keysym::Tab | Keysym::ISO_Left_Tab) => {
+                DesktopKey::StepTab(if modifiers.shift { -1 } else { 1 })
+            }
+            (DesktopMode::Canvas, Keysym::Escape) => DesktopKey::CancelCanvas,
+            _ => DesktopKey::Consume,
+        }
+    }
+}
+
+/// Winit drops synthetic key releases when focus leaves its host window.
+/// Release desktop-owned keys in Smithay and keep their physical releases
+/// from reaching a client if the host reports them after focus returns.
+#[cfg(feature = "nested")]
+pub fn nested_focus_lost(app: &mut App) {
+    app.desktop_input.cancel_super();
+    app.canvas.cancel();
+    let keys = std::mem::take(&mut app.desktop_input.keys);
+    if let Some(keyboard) = app.seat.get_keyboard() {
+        for code in keys.iter().copied() {
+            keyboard.input_intercept(app, code, KeyState::Released, |_, _, _| ());
+        }
+    }
+    app.desktop_input.canceled_keys.extend(keys);
+    app.constrain_camera();
+    refresh_pointer_focus(app);
+}
 
 /// The surface under a point and that surface's global origin.
 type SurfaceFocus = (WlSurface, Point<f64, Logical>);
@@ -166,13 +295,16 @@ pub fn handle<B: InputBackend>(app: &mut App, layout: &OutputLayout, event: Inpu
                 delta_unaccel: event.delta_unaccel(),
                 utime: event.time(),
             };
-            pointer_motion(app, &pointer, target, event.time_msec(), Some(relative));
+            desktop_motion(app, &pointer, target, event.time_msec(), Some(relative));
         }
         InputEvent::PointerMotionAbsolute { event } => {
             let target = layout.clamp(absolute_position(layout, &event));
-            pointer_motion(app, &pointer, target, event.time_msec(), None);
+            desktop_motion(app, &pointer, target, event.time_msec(), None);
         }
         InputEvent::PointerButton { event } => {
+            if desktop_button::<B>(app, &pointer, &event) {
+                return;
+            }
             if event.state() == ButtonState::Pressed && !pointer.is_grabbed() {
                 click_to_focus(app);
                 // The press goes to the surface holding pointer focus, which
@@ -185,19 +317,43 @@ pub fn handle<B: InputBackend>(app: &mut App, layout: &OutputLayout, event: Inpu
             }
             forward_button::<B>(app, &pointer, &event);
         }
-        InputEvent::PointerAxis { event } => forward_axis::<B>(app, &pointer, &event),
+        InputEvent::PointerAxis { event } => {
+            app.desktop_input.use_super();
+            if !app.wall.is_open() && !app.canvas.dragging() {
+                forward_axis::<B>(app, &pointer, &event);
+            }
+        }
         InputEvent::TouchDown { event } => {
+            app.desktop_input.use_super();
+            if app.wall.is_open() {
+                return;
+            }
             let location = event.position_transformed(layout.bounding_size());
             let focus = surface_under(app, location);
             dismiss_popup_grab_outside_touch(app, focus.as_ref().map(|(surface, _)| surface));
             touch_down::<B>(app, focus, location, &event);
         }
         InputEvent::TouchMotion { event } => {
+            if app.wall.is_open() {
+                return;
+            }
             let location = event.position_transformed(layout.bounding_size());
             let focus = surface_under(app, location);
             touch_motion::<B>(app, focus, location, &event);
         }
-        event => forward_common(app, &pointer, event),
+        event => {
+            if matches!(
+                event,
+                InputEvent::GestureSwipeBegin { .. }
+                    | InputEvent::GesturePinchBegin { .. }
+                    | InputEvent::GestureHoldBegin { .. }
+            ) {
+                app.desktop_input.use_super();
+            }
+            if !app.wall.is_open() {
+                forward_common(app, &pointer, event);
+            }
+        }
     }
 }
 
@@ -269,6 +425,11 @@ fn handle_locked<B: InputBackend>(app: &mut App, layout: &OutputLayout, event: I
             locked_pointer_motion(app, layout, &pointer, target, event.time_msec());
         }
         InputEvent::PointerButton { event } => {
+            if event.state() == ButtonState::Released
+                && app.desktop_input.buttons.remove(&event.button_code())
+            {
+                return;
+            }
             // A click moves keyboard focus to the lock surface under the
             // pointer, which is how a multi-output locker is typed into.
             if event.state() == ButtonState::Pressed
@@ -310,6 +471,90 @@ fn absolute_position<B: InputBackend, E: AbsolutePositionEvent<B>>(
     event.position_transformed(layout.bounding_size())
 }
 
+fn desktop_motion(
+    app: &mut App,
+    pointer: &PointerHandle<App>,
+    target: Point<f64, Logical>,
+    time: u32,
+    relative: Option<RelativeMotionEvent>,
+) {
+    if app.canvas.dragging()
+        && let Some(viewport) = app.desktop_output().map(|output| output.rect())
+        && let Some((id, position)) = app.canvas.drag(&app.windows, target, viewport)
+    {
+        app.move_window(id, position);
+    }
+    pointer_motion(app, pointer, target, time, relative);
+}
+
+fn desktop_button<B: InputBackend>(
+    app: &mut App,
+    pointer: &PointerHandle<App>,
+    event: &B::PointerButtonEvent,
+) -> bool {
+    let button = event.button_code();
+    let point = pointer.current_location();
+    if event.state() == ButtonState::Released {
+        if !app.desktop_input.buttons.remove(&button) {
+            return false;
+        }
+        if button == LEFT_BUTTON
+            && app.canvas.dragging()
+            && let Some(viewport) = app.desktop_output().map(|output| output.rect())
+        {
+            let reverse = app
+                .seat
+                .get_keyboard()
+                .is_some_and(|key| key.modifier_state().shift);
+            if let Some((id, position)) = app.canvas.finish(&app.windows, viewport, reverse) {
+                app.move_window(id, position);
+                app.focus_window(id);
+            }
+            if !app.desktop_input.super_held()
+                && let Some(id) = app.canvas.take_preview()
+            {
+                app.focus_window(id);
+            }
+            app.constrain_camera();
+            refresh_pointer_focus(app);
+        }
+        return true;
+    }
+
+    app.desktop_input.use_super();
+    app.desktop_input.buttons.remove(&button);
+    let Some(output) = app.desktop_output() else {
+        return false;
+    };
+    let wall_open = app.wall.is_open();
+    if wall_open {
+        if button == LEFT_BUTTON
+            && let Some(tab) = app
+                .wall
+                .tab_at(point - output.global_location.to_f64(), output.logical_size)
+        {
+            app.wall.select(tab);
+        }
+    } else if !app.canvas.dragging() {
+        if button != LEFT_BUTTON || pointer.is_grabbed() {
+            return false;
+        }
+        let claimed = if app.desktop_input.super_held() {
+            app.canvas.begin(&app.windows, point)
+        } else {
+            app.canvas.begin_empty(&app.windows, point)
+        };
+        if !claimed {
+            return false;
+        }
+        refresh_pointer_focus(app);
+    }
+    app.desktop_input.buttons.insert(button);
+    app.user_actions
+        .record_button_press(SERIAL_COUNTER.next_serial(), None);
+    true
+}
+
 /// Every key passes through the VT-switch intercept, then reaches the
 /// focused surface; the key event is recorded as the latest user action of
 /// its kind with the client that received it, none if it was intercepted.
@@ -318,25 +563,40 @@ fn keyboard<B: InputBackend>(app: &mut App, event: B::KeyboardKeyEvent) {
         .seat
         .get_keyboard()
         .expect("App::new always creates a keyboard");
-    let pressed = event.state() == KeyState::Pressed;
+    let state = event.state();
+    let pressed = state == KeyState::Pressed;
     let serial = SERIAL_COUNTER.next_serial();
-    let intercepted = keyboard.input::<(), _>(
+    let code = event.key_code();
+    let time = event.time_msec();
+    let intercepted = keyboard.input::<DesktopKey, _>(
         app,
-        event.key_code(),
-        event.state(),
+        code,
+        state,
         serial,
-        event.time_msec(),
+        time,
         move |app, modifiers, keysym| {
-            if intercept_vt_switch(
-                app,
-                modifiers,
-                keysym.modified_sym(),
-                &keysym.raw_syms(),
-                pressed,
-            ) {
-                FilterResult::Intercept(())
+            let raw = keysym.raw_syms();
+            if intercept_vt_switch(app, modifiers, keysym.modified_sym(), &raw, pressed) {
+                app.desktop_input.use_super();
+                return FilterResult::Intercept(DesktopKey::Consume);
+            }
+            let sym = raw
+                .first()
+                .copied()
+                .unwrap_or_else(|| keysym.modified_sym());
+            let mode = if app.session_locked() || app.desktop_output().is_none() {
+                DesktopMode::Disabled
+            } else if app.wall.is_open() {
+                DesktopMode::Wall
             } else {
-                FilterResult::Forward
+                DesktopMode::Canvas
+            };
+            match app
+                .desktop_input
+                .key(code, state, time, sym, modifiers, mode)
+            {
+                DesktopKey::Forward => FilterResult::Forward,
+                action => FilterResult::Intercept(action),
             }
         },
     );
@@ -347,7 +607,26 @@ fn keyboard<B: InputBackend>(app: &mut App, event: B::KeyboardKeyEvent) {
         .then(|| keyboard.current_focus())
         .flatten()
         .and_then(|focus| focus.wl_surface().as_deref().and_then(client_of));
-    app.user_actions.record_key(serial, event.state(), receiver);
+    app.user_actions.record_key(serial, state, receiver);
+    match intercepted {
+        Some(DesktopKey::ToggleWall) => app.toggle_wall(),
+        Some(DesktopKey::CloseWall) => app.close_wall(),
+        Some(DesktopKey::StepTab(direction)) => app.wall.step(direction),
+        Some(DesktopKey::FinishSuper) => {
+            if !app.canvas.dragging()
+                && let Some(id) = app.canvas.take_preview()
+            {
+                app.focus_window(id);
+                refresh_pointer_focus(app);
+            }
+        }
+        Some(DesktopKey::CancelCanvas) => {
+            app.canvas.cancel();
+            app.constrain_camera();
+            refresh_pointer_focus(app);
+        }
+        _ => {}
+    }
 }
 
 /// Reserves the VT-switch keys when switching is enabled (TTY backend
@@ -428,8 +707,11 @@ fn xf86_vt_number(sym: Keysym) -> Option<i32> {
 }
 
 fn surface_under(app: &App, location: Point<f64, Logical>) -> Option<SurfaceFocus> {
+    if app.wall.is_open() || app.canvas.dragging() {
+        return None;
+    }
     app.windows
-        .surface_under(location)
+        .surface_under_at(location, app.camera_offset())
         .map(|hit| (hit.surface, hit.origin))
 }
 
@@ -636,7 +918,10 @@ fn locked_pointer_motion(
 /// a popup (through Smithay's `PopupPointerGrab`) or ends a move does not
 /// also switch windows.
 fn click_to_focus(app: &mut App) {
-    let Some(hit) = app.windows.surface_under(app.pointer_location()) else {
+    let Some(hit) = app
+        .windows
+        .surface_under_at(app.pointer_location(), app.camera_offset())
+    else {
         return;
     };
     if app
@@ -928,6 +1213,90 @@ pub fn cancel_touch_sequences(app: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn super_tap_toggles_but_a_chord_or_long_hold_does_not() {
+        let mut desktop = DesktopInput::default();
+        let mut event = |code, state, time, sym| {
+            desktop.key(
+                Keycode::new(code),
+                state,
+                time,
+                sym,
+                &ModifiersState::default(),
+                DesktopMode::Canvas,
+            )
+        };
+        for (start, finish, expectation) in [
+            (0, 200, DesktopKey::ToggleWall),
+            (1000, 1600, DesktopKey::FinishSuper),
+        ] {
+            assert_eq!(
+                event(133, KeyState::Pressed, start, Keysym::Super_L),
+                DesktopKey::Consume
+            );
+            assert_eq!(
+                event(133, KeyState::Released, finish, Keysym::Super_L),
+                expectation
+            );
+        }
+        assert_eq!(
+            event(133, KeyState::Pressed, 2000, Keysym::Super_L),
+            DesktopKey::Consume
+        );
+        assert_eq!(
+            event(41, KeyState::Pressed, 2050, Keysym::f),
+            DesktopKey::Consume
+        );
+        assert_eq!(
+            event(133, KeyState::Released, 2100, Keysym::Super_L),
+            DesktopKey::FinishSuper
+        );
+        assert_eq!(
+            event(41, KeyState::Released, 2150, Keysym::f),
+            DesktopKey::Consume
+        );
+    }
+
+    #[test]
+    fn wall_keeps_the_release_of_a_key_it_captured_across_lock_or_close() {
+        let mut desktop = DesktopInput::default();
+        let modifiers = ModifiersState::default();
+        let escape = Keycode::new(9);
+        assert_eq!(
+            desktop.key(
+                escape,
+                KeyState::Pressed,
+                10,
+                Keysym::Escape,
+                &modifiers,
+                DesktopMode::Wall
+            ),
+            DesktopKey::CloseWall,
+        );
+        assert_eq!(
+            desktop.key(
+                escape,
+                KeyState::Released,
+                20,
+                Keysym::Escape,
+                &modifiers,
+                DesktopMode::Disabled
+            ),
+            DesktopKey::Consume,
+        );
+        assert_eq!(
+            desktop.key(
+                escape,
+                KeyState::Pressed,
+                30,
+                Keysym::Escape,
+                &modifiers,
+                DesktopMode::Disabled
+            ),
+            DesktopKey::Forward,
+        );
+    }
 
     #[test]
     fn user_action_serials_keep_the_latest_action_of_each_kind() {

@@ -20,8 +20,8 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{IsAlive, Logical, Point, Rectangle, Serial, Size};
 use smithay::xwayland::xwm;
 
-use crate::state::App;
 use crate::windows::{ManagedWindow, WindowId};
+use crate::{canvas, state::App};
 
 /// The window edges a resize moves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -291,6 +291,7 @@ pub fn begin_move(app: &mut App, id: WindowId, serial: Serial) {
         start_data,
         window: id,
         initial_location,
+        moved: false,
     };
     pointer.set_grab(app, grab, serial, Focus::Clear);
 }
@@ -469,10 +470,11 @@ fn end_grab(
     time: u32,
 ) {
     handle.unset_grab(grab, app, serial, time, false);
+    app.constrain_camera();
     let location = handle.current_location();
     let focus = app
         .windows
-        .surface_under(location)
+        .surface_under_at(location, app.camera_offset())
         .map(|hit| (hit.surface, hit.origin));
     handle.motion(
         app,
@@ -491,6 +493,7 @@ pub struct MoveGrab {
     start_data: GrabStartData<App>,
     window: WindowId,
     initial_location: Point<i32, Logical>,
+    moved: bool,
 }
 
 impl PointerGrab<App> for MoveGrab {
@@ -502,8 +505,17 @@ impl PointerGrab<App> for MoveGrab {
         event: &MotionEvent,
     ) {
         handle.motion(app, None, event);
-        let location = self.initial_location + offset(&self.start_data, event.location);
-        if !app.move_window(self.window, location) {
+        let desired = self.initial_location + offset(&self.start_data, event.location);
+        let location = match app.desktop_output() {
+            Some(output) => {
+                canvas::limit_window_move(&app.windows, self.window, desired, output.rect())
+            }
+            None => Some(desired),
+        };
+        if let Some(location) = location.filter(|location| app.move_window(self.window, *location))
+        {
+            self.moved |= location != self.initial_location;
+        } else {
             end_grab(self, app, handle, event.serial, event.time);
         }
     }
@@ -514,7 +526,20 @@ impl PointerGrab<App> for MoveGrab {
         handle: &mut PointerInnerHandle<'_, App>,
         event: &ButtonEvent,
     ) {
-        end_on_release(self, app, handle, event);
+        handle.button(app, event);
+        if !handle.current_pressed().is_empty() {
+            return;
+        }
+        if self.moved
+            && !app.session_locked()
+            && let Some(output) = app.desktop_output()
+            && let Some(location) = app
+                .canvas
+                .snap_move(&app.windows, self.window, output.rect())
+        {
+            app.move_window(self.window, location);
+        }
+        end_grab(self, app, handle, event.serial, event.time);
     }
 
     pass_through_pointer_events!();
