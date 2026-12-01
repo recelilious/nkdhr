@@ -342,6 +342,7 @@ impl App {
 
     pub fn close_wall(&mut self) {
         if self.wall.is_open() {
+            self.desktop_input.cancel_wall_drag();
             self.wall.close();
             match self.focus_before_wall.take() {
                 Some(target) if target.alive() => self.set_keyboard_focus(Some(target)),
@@ -668,6 +669,7 @@ impl App {
     pub(crate) fn remember_focus_for_lock(&mut self) {
         self.canvas.cancel();
         self.desktop_input.cancel_super();
+        self.desktop_input.cancel_wall_drag();
         if self.wall.is_open() {
             self.wall.close();
             self.focus_before_lock = self.focus_before_wall.take();

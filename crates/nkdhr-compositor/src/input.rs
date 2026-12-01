@@ -41,6 +41,13 @@ use crate::windows::ManagedWindow;
 
 const LEFT_BUTTON: u32 = 0x110;
 const SUPER_TAP_MS: u32 = 500;
+const WALL_DRAG_THRESHOLD: f64 = 7.0;
+
+struct WallPress {
+    start: Point<f64, Logical>,
+    last: Point<f64, Logical>,
+    dragged: bool,
+}
 
 #[derive(Default)]
 pub struct DesktopInput {
@@ -49,6 +56,7 @@ pub struct DesktopInput {
     keys: HashSet<Keycode>,
     canceled_keys: HashSet<Keycode>,
     buttons: HashSet<u32>,
+    wall_press: Option<WallPress>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,6 +89,10 @@ impl DesktopInput {
     pub fn cancel_super(&mut self) {
         self.super_press = None;
         self.super_used = false;
+    }
+
+    pub fn cancel_wall_drag(&mut self) {
+        self.wall_press = None;
     }
 
     fn key(
@@ -159,6 +171,7 @@ impl DesktopInput {
 #[cfg(feature = "nested")]
 pub fn nested_focus_lost(app: &mut App) {
     app.desktop_input.cancel_super();
+    app.desktop_input.cancel_wall_drag();
     app.canvas.cancel();
     let keys = std::mem::take(&mut app.desktop_input.keys);
     if let Some(keyboard) = app.seat.get_keyboard() {
@@ -319,7 +332,20 @@ pub fn handle<B: InputBackend>(app: &mut App, layout: &OutputLayout, event: Inpu
         }
         InputEvent::PointerAxis { event } => {
             app.desktop_input.use_super();
-            if !app.wall.is_open() && !app.canvas.dragging() {
+            if app.wall.is_open() {
+                if let Some(size) = app.desktop_output().map(|output| output.logical_size) {
+                    let amount = |axis| {
+                        event
+                            .amount(axis)
+                            .or_else(|| event.amount_v120(axis).map(|steps| steps * 0.5))
+                            .unwrap_or_default()
+                    };
+                    app.wall.pan(
+                        (-amount(Axis::Horizontal), -amount(Axis::Vertical)).into(),
+                        size,
+                    );
+                }
+            } else if !app.canvas.dragging() {
                 forward_axis::<B>(app, &pointer, &event);
             }
         }
@@ -478,6 +504,17 @@ fn desktop_motion(
     time: u32,
     relative: Option<RelativeMotionEvent>,
 ) {
+    if app.wall.is_open()
+        && let Some(size) = app.desktop_output().map(|output| output.logical_size)
+        && let Some(press) = app.desktop_input.wall_press.as_mut()
+    {
+        let distance = target - press.start;
+        if press.dragged || distance.x.hypot(distance.y) >= WALL_DRAG_THRESHOLD {
+            app.wall.pan(target - press.last, size);
+            press.last = target;
+            press.dragged = true;
+        }
+    }
     if app.canvas.dragging()
         && let Some(viewport) = app.desktop_output().map(|output| output.rect())
         && let Some((id, position)) = app.canvas.drag(&app.windows, target, viewport)
@@ -497,6 +534,15 @@ fn desktop_button<B: InputBackend>(
     if event.state() == ButtonState::Released {
         if !app.desktop_input.buttons.remove(&button) {
             return false;
+        }
+        if button == LEFT_BUTTON
+            && let Some(press) = app.desktop_input.wall_press.take()
+            && !press.dragged
+            && app.wall.is_open()
+            && let Some(output) = app.desktop_output()
+        {
+            app.wall
+                .click(point - output.global_location.to_f64(), output.logical_size);
         }
         if button == LEFT_BUTTON
             && app.canvas.dragging()
@@ -523,17 +569,16 @@ fn desktop_button<B: InputBackend>(
 
     app.desktop_input.use_super();
     app.desktop_input.buttons.remove(&button);
-    let Some(output) = app.desktop_output() else {
+    if app.desktop_output().is_none() {
         return false;
-    };
-    let wall_open = app.wall.is_open();
-    if wall_open {
-        if button == LEFT_BUTTON
-            && let Some(tab) = app
-                .wall
-                .tab_at(point - output.global_location.to_f64(), output.logical_size)
-        {
-            app.wall.select(tab);
+    }
+    if app.wall.is_open() {
+        if button == LEFT_BUTTON {
+            app.desktop_input.wall_press = Some(WallPress {
+                start: point,
+                last: point,
+                dragged: false,
+            });
         }
     } else if !app.canvas.dragging() {
         if button != LEFT_BUTTON || pointer.is_grabbed() {
@@ -610,8 +655,16 @@ fn keyboard<B: InputBackend>(app: &mut App, event: B::KeyboardKeyEvent) {
     app.user_actions.record_key(serial, state, receiver);
     match intercepted {
         Some(DesktopKey::ToggleWall) => app.toggle_wall(),
-        Some(DesktopKey::CloseWall) => app.close_wall(),
-        Some(DesktopKey::StepTab(direction)) => app.wall.step(direction),
+        Some(DesktopKey::CloseWall) => {
+            app.desktop_input.cancel_wall_drag();
+            if !app.wall.back() {
+                app.close_wall();
+            }
+        }
+        Some(DesktopKey::StepTab(direction)) => {
+            app.desktop_input.cancel_wall_drag();
+            app.wall.step(direction);
+        }
         Some(DesktopKey::FinishSuper) => {
             if !app.canvas.dragging()
                 && let Some(id) = app.canvas.take_preview()

@@ -106,10 +106,12 @@ git show archive/interaction-v1:<path>   # one file from it
 
 Run the new single-display prototype with
 `cargo run -p nkdhr-compositor -- --nested`. Tap the Windows key (Super)
-to open the wall. Click a tab or use the arrow keys to switch between
-Home, Applications, Files, Workspaces and System. Drag empty desktop space
-to pan, or hold Super and drag a window to move it. The wall and seam
-take inspiration from Folia's Bravais design.
+to open a viewport filled by tiles on both sides of a narrow library
+seam. Drag or scroll to browse the wall. Click a tile to open details
+in the seam, or switch between Home, Applications, Files, Workspaces
+and System with the bottom tabs or the arrow keys. On the desktop,
+drag empty space to pan or hold Super and drag a window to move it.
+The wall and seam take inspiration from Folia's Bravais design.
 
 ### Crates
 
